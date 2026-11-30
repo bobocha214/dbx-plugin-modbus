@@ -245,6 +245,12 @@
       /* Two controls sharing a row, as start/quantity naturally pair. */
       .form-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 9px; }
       .form-pair .form-row + .form-row { margin-top: 0; }
+      /* A one-line note under a form pairing, for a convention the label
+         alone cannot explain — here, protocol offsets versus PLC addresses. */
+      .field-hint {
+        margin-top: 6px; font-size: 11px; line-height: 1.45;
+        color: var(--dbx-muted-fg);
+      }
       /* Device connection state, shown in the form as colour and words. */
       .device-status { font-size: 12px; line-height: 1.5; }
       .device-status.ok { color: var(--dbx-success); }
@@ -628,6 +634,7 @@
           writeHint: "Double-click a value to write it: Enter sends, Esc or clicking elsewhere cancels. Discrete inputs and input registers are read-only.",
           writeCancelled: "Not written — press Enter to send a value.",
           start: "Start address", scope: "Range", config: "Configuration",
+          startHint: "Protocol address, counted from 0. Shown in the sheet as {addr}.",
           scopes: "Configurations", addScope: "New configuration", removeScope: "Delete",
           wordBig: "High first", wordLittle: "Low first",
           displayOnly: "Changes the decoded value only, never the raw registers.",
@@ -642,6 +649,9 @@
           // Devices
           device: "Device", tabDevices: "Devices", tabRanges: "Ranges",
           addDevice: "Add device", deviceName: "Name", groupDevice: "Address",
+          refreshDevices: "Refresh device list",
+          devicesUpToDate: "Device list is up to date.",
+          devicesAdded: "Synced {n} new device(s).",
           host: "Host", port: "Port", deviceTimeout: "Timeout (ms)",
           groupConnection: "Connection", connect: "Connect", disconnect: "Disconnect",
           reconnect: "Reconnect", deleteDevice: "Delete",
@@ -684,6 +694,7 @@
           writeHint: "双击数值即可改写：回车发送，Esc 或点别处取消；离散输入与输入寄存器为只读。",
           writeCancelled: "未写入——需要按回车才会发送。",
           start: "起始地址", scope: "范围", config: "配置",
+          startHint: "协议地址，从 0 开始计数；表格中显示为 {addr}。",
           scopes: "配置", addScope: "新建配置", removeScope: "删除",
           wordBig: "高字在前", wordLittle: "低字在前",
           displayOnly: "仅影响解析出的数值，不改变读到的原始寄存器。",
@@ -697,6 +708,9 @@
           selectRange: "在单页中查看",
           device: "设备", tabDevices: "设备", tabRanges: "配置",
           addDevice: "添加设备", deviceName: "名称", groupDevice: "地址",
+          refreshDevices: "刷新设备列表",
+          devicesUpToDate: "设备列表已是最新。",
+          devicesAdded: "已同步 {n} 个新设备。",
           host: "IP 地址", port: "端口", deviceTimeout: "超时（毫秒）",
           groupConnection: "连接", connect: "连接", disconnect: "断开",
           reconnect: "重连", deleteDevice: "删除",
@@ -815,9 +829,32 @@
         }
       }
 
-      /** Five-digit, zero-padded address, as PLC documentation prints it. */
-      function formatAddress(address) {
-        return String(address).padStart(5, "0");
+      /**
+       * The digit prefix PLC documentation and every Modbus address table use
+       * to name an area: coils are 0xxxx, discrete inputs 1xxxx, input
+       * registers 3xxxx and holding registers 4xxxx, each numbered from 1.
+       * The address on the wire stays the zero-based offset; only the label
+       * the user reads changes.
+       */
+      function areaAddressBase(area) {
+        const key = String(area || "").toLowerCase();
+        if (key.startsWith("coil")) return 1;
+        if (key.startsWith("discrete")) return 10001;
+        if (key.startsWith("input")) return 30001;
+        if (key.startsWith("holding")) return 40001;
+        return undefined;
+      }
+
+      /**
+       * The address as PLC documentation prints it: holding register offset 0
+       * reads as 40001, a coil offset 0 as 00001. Five digits is the usual
+       * width; a range that runs past 9999 simply grows a sixth digit.
+       */
+      function formatAddress(address, area) {
+        const base = areaAddressBase(area);
+        const offset = Number(address);
+        const value = base === undefined || Number.isNaN(offset) ? address : base + offset;
+        return String(value).padStart(5, "0");
       }
 
       // How many 16-bit registers each data type occupies, and how to read the
@@ -1097,7 +1134,11 @@
       const TRANSPORT_HINTS = [
         /^connect/i, /timed out/i, /connection/i, /socket/i, /broken pipe/i,
         /reset by peer/i, /read response/i, /write request/i, /write response/i,
-        /cannot resolve/i, /no address/i
+        /cannot resolve/i, /no address/i,
+        // A desynced MBAP stream is as good as a lost socket: the sidecar has
+        // already retried once on a fresh connection, so let the device reconnect.
+        /transaction id mismatch/i, /unexpected protocol id/i,
+        /truncated modbus response/i
       ];
 
       function isTransportError(message) {
@@ -1128,6 +1169,24 @@
         const deviceOf = (scope) => deviceById(scope && scope.deviceId) || state.devices[0] || null;
         const sessionId = (device) => DEVICE_KEY_PREFIX + device.id;
         const scopesOf = (deviceId) => state.scopes.filter((scope) => scope.deviceId === deviceId);
+        // An error device already owns a backoff timer. Polling must neither
+        // dial it again nor clear that timer, otherwise the 1→30s delay never
+        // takes effect and every tick opens two sockets in probe().
+        const retryPending = (device) =>
+          Boolean(device && device.status === "error" && device.retryTimer);
+
+        // The DBX AI binds a tool call to the host connection, while the
+        // workbench owns sessions per device. Tell the sidecar which device is
+        // focused so `modbus_read` resolves the right one. Routing only: a
+        // failure here must never block the workbench.
+        async function bindActiveDevice(device) {
+          if (!connectionId || !device || !device.host) return;
+          try {
+            await invoke("modbus/bind", { connectionId, deviceId: device.id }, 10000);
+          } catch (error) {
+            // AI calls simply stay unbound; normal reads are unaffected.
+          }
+        }
 
         // ---- header counters and device state -------------------------------
         const sTx = stat(t.tx, 0);
@@ -1150,9 +1209,14 @@
         const deviceTab = el("button", { class: "tab", text: t.tabDevices, onclick: () => setTab("devices") });
         const rangeTab = el("button", { class: "tab", text: t.tabRanges, onclick: () => setTab("ranges") });
         const addButton = el("button", { class: "icon ghost", text: "+", onclick: () => addCurrent() });
+        const refreshButton = el("button", {
+          class: "icon ghost", text: "⟳", title: t.refreshDevices,
+          onclick: () => refreshDevices()
+        });
         const sidebarHead = el("div", { class: "sidebar-head" }, [
           el("div", { class: "tabs", role: "tablist" }, [deviceTab, rangeTab]),
           el("span", { class: "spacer" }),
+          refreshButton,
           addButton
         ]);
 
@@ -1298,7 +1362,15 @@
 
         // ---- persistence ----------------------------------------------------
         function persistDevices() {
-          writeStorage(deviceKey, persistable(state.devices, DEVICE_KEYS));
+          const definitions = persistable(state.devices, DEVICE_KEYS);
+          writeStorage(deviceKey, definitions);
+          // Mirror to the sidecar so MCP clients see the same devices. `merge`
+          // matters: a full replace would delete a device an MCP client created
+          // while this page was open and had not polled the mirror yet. Removing
+          // a device goes through modbus/close with `remove: true` instead.
+          // Fire and forget: storage is the authoritative copy, a missing
+          // backend must never block a local edit.
+          invoke("modbus/config", { devices: definitions, merge: true }, 10000).catch(() => {});
         }
 
         function persistScopes() {
@@ -1309,10 +1381,85 @@
           });
         }
 
+        // ---- device mirror --------------------------------------------------
+        /** True while a control inside the config form has focus. Rebuilding
+         *  the form then would drop the caret mid-edit. */
+        function formFocused() {
+          const focused = document.activeElement;
+          return Boolean(focused && configForm.contains(focused)
+            && /^(INPUT|SELECT|TEXTAREA)$/.test(focused.tagName));
+        }
+
+        /**
+         * Pulls device definitions an MCP client created while this page was
+         * open. The sidecar mirror is the only channel the page has to learn
+         * about them — nothing pushes an event. Local definitions always win:
+         * the workbench owns what a person typed, so the mirror only adds
+         * devices this page has never seen. Returns how many were added.
+         */
+        async function syncDeviceMirror(options) {
+          const opts = options || {};
+          let mirror = null;
+          try {
+            mirror = await invoke("modbus/config", {}, 10000);
+          } catch (error) {
+            if (opts.announce) toast(errorText(error), "error");
+            return 0;
+          }
+          const known = new Set(state.devices.map((device) => device.id));
+          const added = [];
+          for (const definition of (mirror && mirror.devices) || []) {
+            if (!definition || !definition.id || known.has(definition.id)) continue;
+            // A draft with no address cannot be dialled and would only sit in
+            // the list; the boot-time merge applies the same rule.
+            if (!String(definition.host || "").trim()) continue;
+            added.push(newDevice(definition));
+            known.add(definition.id);
+          }
+          if (!added.length) {
+            if (opts.announce) toast(t.devicesUpToDate, "info");
+            return 0;
+          }
+          state.devices.push(...added);
+          // Merge back so the mirror keeps both sides, then redraw the list. A
+          // form rebuild is fine unless a field is being typed into.
+          persistDevices();
+          renderDeviceList();
+          renderHeaderDevice();
+          if (!formFocused()) renderSidebar();
+          if (opts.announce) toast(t.devicesAdded.replace("{n}", added.length), "info");
+          return added.length;
+        }
+
+        /** The refresh button: pull the mirror and always redraw. */
+        async function refreshDevices() {
+          refreshButton.disabled = true;
+          try {
+            const added = await syncDeviceMirror({ announce: true });
+            // Nothing new still redraws, so a manual refresh is a true snapshot
+            // of what the workbench and the sidecar agree on.
+            if (!added) renderSidebar();
+          } finally {
+            refreshButton.disabled = false;
+          }
+        }
+
+        // An MCP client can create a device at any moment and nothing pushes an
+        // event to this page, so the device page polls the mirror slowly. It
+        // stays quiet while the page is hidden, a read is in flight, or another
+        // tab is showing — switching to the device tab pulls once anyway.
+        setInterval(() => {
+          if (document.hidden || state.busy || state.tab !== "devices") return;
+          void syncDeviceMirror({});
+        }, 5000);
+
         // ---- tabs -----------------------------------------------------------
         function setTab(tab) {
           state.tab = tab;
           renderSidebar();
+          // Opening the device page is also a refresh point: the AI may have
+          // created devices since the last look.
+          if (tab === "devices") void syncDeviceMirror({});
         }
 
         function addCurrent() {
@@ -1428,6 +1575,7 @@
           if (!deviceScopes.some((scope) => scope.id === state.activeId)) {
             state.activeId = deviceScopes.length ? deviceScopes[0].id : null;
           }
+          void bindActiveDevice(device);
           renderSidebar();
           renderHeaderDevice();
           if (state.activeId) {
@@ -1449,6 +1597,7 @@
             : {});
           state.devices.push(device);
           state.selectedDeviceId = device.id;
+          void bindActiveDevice(device);
           persistDevices();
           renderSidebar();
           renderHeaderDevice();
@@ -1470,7 +1619,9 @@
             destructive: true
           });
           if (!confirmed) return;
-          closeDevice(device);
+          // Not awaited: the list should drop the device immediately, while the
+          // mirrored definition is removed from the sidecar in the background.
+          void closeDevice(device, true);
           state.devices = state.devices.filter((entry) => entry !== device);
           // Keep the focus on whatever the active range still belongs to, so the
           // right side does not jump to an unrelated device.
@@ -1480,6 +1631,7 @@
             if (!state.scopes.some((scope) => scope.id === state.activeId)) {
               state.activeId = survivor ? (scopesOf(survivor.id)[0]?.id || null) : null;
             }
+            void bindActiveDevice(survivor);
           }
           persistDevices();
           renderSidebar();
@@ -1494,6 +1646,7 @@
          */
         async function openDevice(device, options) {
           if (!device || device.status === "opening") return false;
+          const opts = options || {};
           // A device with no address has nothing to dial. Retrying it would spin
           // forever on a field the user has not filled in yet, so it stays idle
           // and the first-run prompt keeps pointing at the form.
@@ -1507,7 +1660,10 @@
             syncDeviceState();
             return false;
           }
-          const quiet = options && options.quiet;
+          // A scheduled backoff owns this device until its timer fires. Only
+          // the timer itself or an explicit Connect click may dial early.
+          if (!opts.force && retryPending(device)) return false;
+          const quiet = opts.quiet;
           clearTimeout(device.retryTimer);
           device.retryTimer = null;
           device.status = "opening";
@@ -1525,6 +1681,7 @@
               device.status = "open";
               device.latencyMs = typeof response.latencyMs === "number" ? response.latencyMs : null;
               device.retryDelay = 0;
+              void bindActiveDevice(device);
             } else {
               device.status = "error";
               device.latencyMs = null;
@@ -1543,7 +1700,7 @@
           return device.status === "open";
         }
 
-        async function closeDevice(device) {
+        async function closeDevice(device, remove) {
           if (!device) return;
           clearTimeout(device.retryTimer);
           device.retryTimer = null;
@@ -1552,7 +1709,10 @@
           device.latencyMs = null;
           device.error = null;
           try {
-            await invoke("modbus/close", { deviceId: device.id }, 10000);
+            // `remove` is the device being deleted: the sidecar drops the
+            // mirrored definition too, otherwise the next pull would bring it
+            // back into the list.
+            await invoke("modbus/close", { deviceId: device.id, remove: Boolean(remove) }, 10000);
           } catch (error) {
             // A close that the backend did not confirm still leaves the device
             // idle here; the next open replaces the session anyway.
@@ -1635,7 +1795,7 @@
           const errorLine = el("div", { class: "device-error" });
           const connectButton = el("button", {
             class: "primary", text: t.connect,
-            onclick: () => { device.retryDelay = 0; openDevice(device); }
+            onclick: () => { device.retryDelay = 0; openDevice(device, { force: true }); }
           });
           const disconnectButton = el("button", { text: t.disconnect, onclick: () => closeDevice(device) });
           const deleteButton = el("button", {
@@ -1727,7 +1887,7 @@
               el("span", { class: "scope-name", text: scopeTitle(scope), title: scopeTitle(scope) }),
               el("span", {
                 class: "scope-meta",
-                text: `${formatAddress(scope.start)}–${formatAddress(scope.start + Math.max(1, scope.quantity) * (isBitArea(scope.area) ? 1 : registerCount(scope.dataType)) - 1)} · ${deviceLabel(deviceOf(scope))}`
+                text: `${formatAddress(scope.start, scope.area)}–${formatAddress(scope.start + Math.max(1, scope.quantity) * (isBitArea(scope.area) ? 1 : registerCount(scope.dataType)) - 1, scope.area)} · ${deviceLabel(deviceOf(scope))}`
               })
             ]));
             item.appendChild(el("button", {
@@ -1763,6 +1923,7 @@
           state.scopes.push(scope);
           state.activeId = scope.id;
           state.selectedDeviceId = scope.deviceId;
+          void bindActiveDevice(deviceById(scope.deviceId));
           persistScopes();
           renderSidebar();
           renderGrid(true);
@@ -1790,6 +1951,7 @@
           if (state.activeId === scope.id) return;
           state.activeId = scope.id;
           state.selectedDeviceId = scope.deviceId;
+          void bindActiveDevice(deviceById(scope.deviceId));
           persistScopes();
           renderSidebar();
           renderGrid(true);
@@ -1848,6 +2010,7 @@
               if (scope.quantity > cap) scope.quantity = cap;
               quantityInput.max = String(cap);
               syncQuantityHint();
+              syncStartHint();
               changedDefinition();
             }
           }, AREAS.map((value) => el("option", {
@@ -1861,11 +2024,22 @@
               : t.quantityHintRegs.replace("{rc}", registerCount(scope.dataType));
           };
           syncQuantityHint();
+          const startInput = numberInput(scope, "start", 0, 65535, changedDefinition);
+          // The field takes the protocol offset; the sheet prints the PLC
+          // address. Spelling out the conversion once beats letting someone
+          // type 40001 and silently read address 40001 on the wire.
+          const startHint = el("div", { class: "field-hint" });
+          const syncStartHint = () => {
+            startHint.textContent = t.startHint.replace("{addr}", formatAddress(0, scope.area));
+            startInput.title = startHint.textContent;
+          };
+          syncStartHint();
           formPair(
             addressSection,
-            t.start, numberInput(scope, "start", 0, 65535, changedDefinition),
+            t.start, startInput,
             t.quantity, quantityInput
           );
+          addressSection.appendChild(startHint);
           configForm.appendChild(addressSection);
 
           // ---- interpretation ------------------------------------------------
@@ -2060,6 +2234,9 @@
             return;
           }
           if (device.status !== "open") {
+            // A backoff timer already owns an error device: this tick must not
+            // dial, and must not clear the timer. The timer's reconnect reads.
+            if (retryPending(device)) { state.readQueued = false; return; }
             // The first read of a device is also the thing that connects it.
             const opened = await openDevice(device, { quiet: true });
             // A dial that failed already scheduled a retry, which reads on the
@@ -2172,7 +2349,7 @@
             at: new Date(),
             deviceId: device ? device.id : "",
             device: deviceLabel(device),
-            range: `${formatAddress(scope.start)}–${formatAddress(scope.start + Math.max(1, scope.quantity) * (isBitArea(scope.area) ? 1 : registerCount(scope.dataType)) - 1)}`,
+            range: `${formatAddress(scope.start, scope.area)}–${formatAddress(scope.start + Math.max(1, scope.quantity) * (isBitArea(scope.area) ? 1 : registerCount(scope.dataType)) - 1, scope.area)}`,
             ok: Boolean(ok),
             message: String(message || ""),
             durationMs: Math.max(0, Number(durationMs) || 0),
@@ -2332,7 +2509,7 @@
               el("span", { class: "rb-title", text: scopeTitle(scope) }),
               el("span", {
                 class: "rb-meta",
-                text: `${formatAddress(scope.start)}–${formatAddress(endAddr)} · ${t[scope.area] || scope.area} · ${scope.dataType}`
+                text: `${formatAddress(scope.start, scope.area)}–${formatAddress(endAddr, scope.area)} · ${t[scope.area] || scope.area} · ${scope.dataType}`
               })
             ]);
             // Each block shows its own decoded value for register areas.
@@ -2384,9 +2561,10 @@
           const table = el("table", { class: "poll" });
           const headRow = el("tr");
           for (let col = 0; col < cols; col += 1) {
-            // The base address of each column, printed like Modbus Poll's
-            // "00000" header so the sheet reads like PLC documentation.
-            headRow.appendChild(el("th", { text: formatAddress(scope.start + col * rows * rc) }));
+            // The base address of each column, printed the way PLC
+            // documentation numbers the area ("40001"), so the sheet reads
+            // like the register map it came from.
+            headRow.appendChild(el("th", { text: formatAddress(scope.start + col * rows * rc, scope.area) }));
           }
           table.appendChild(el("thead")).appendChild(headRow);
 
@@ -2400,7 +2578,7 @@
               if (valueIndex >= total) break;
               const address = scope.start + valueIndex * rc;
               const td = el("td", { class: "val" });
-              td.appendChild(el("span", { class: "cell-addr", text: formatAddress(address) }));
+              td.appendChild(el("span", { class: "cell-addr", text: formatAddress(address, scope.area) }));
               const holder = el("span", { class: "cell-value v" });
               td.appendChild(holder);
 
@@ -2413,11 +2591,11 @@
                 record.bit = bitState;
               }
               if (scope.area === "holding" || scope.area === "coil") {
-                holder.title = `${formatAddress(address)} · ${bit ? "" : scope.dataType + " · "}${t.writeHint}`;
+                holder.title = `${formatAddress(address, scope.area)} · ${bit ? "" : scope.dataType + " · "}${t.writeHint}`;
                 holder.addEventListener("dblclick", () => beginInlineEdit(scope, record));
               } else {
                 holder.classList.add("readonly");
-                holder.title = `${formatAddress(address)} · ${t.readOnlyArea}`;
+                holder.title = `${formatAddress(address, scope.area)} · ${t.readOnlyArea}`;
               }
               records.push(record);
               tr.appendChild(td);
@@ -2449,7 +2627,7 @@
           const rc = bit ? 1 : registerCount(scope.dataType);
           const total = Math.max(1, scope.quantity);
           const rangeEnd = scope.start + total * rc - 1;
-          rangeLabel.textContent = `${formatAddress(scope.start)} – ${formatAddress(rangeEnd)} · ${total} ${t.items}`;
+          rangeLabel.textContent = `${formatAddress(scope.start, scope.area)} – ${formatAddress(rangeEnd, scope.area)} · ${total} ${t.items}`;
 
           // A device that cannot be reached explains an empty grid better than
           // the last read error does, so it takes precedence.
@@ -2628,7 +2806,7 @@
             captureFrames(result && result.frames, device);
             updateCounters();
             if (result && result.ok) {
-              toast(`${formatAddress(address)} ← ${raw}`, "info");
+              toast(`${formatAddress(address, scope.area)} ← ${raw}`, "info");
               readActive();
             } else {
               state.err += 1;
@@ -2687,6 +2865,21 @@
           let devices = Array.isArray(savedDevices)
             ? savedDevices.filter((entry) => entry && entry.host).map((entry) => newDevice(entry))
             : [];
+
+          // Play back devices an MCP client created: the sidecar mirrors every
+          // definition, and a tool can run while this workbench is closed. Merge
+          // by id so a locally edited device keeps its user-chosen settings.
+          try {
+            const mirror = await invoke("modbus/config", {}, 10000);
+            for (const definition of (mirror.devices || [])) {
+              if (!definition || !definition.id || !definition.host) continue;
+              if (devices.some((device) => device.id === definition.id)) continue;
+              devices.push(newDevice(definition));
+            }
+          } catch (error) {
+            // Older sidecars have no config method; storage still works.
+          }
+
           let scopes = [];
 
           if (savedScopes && Array.isArray(savedScopes.scopes) && savedScopes.scopes.length) {
@@ -2727,6 +2920,7 @@
 
           state.devices = devices;
           state.selectedDeviceId = devices[0].id;
+          void bindActiveDevice(devices[0]);
 
           // Nothing configured yet: land on the device form, because an address
           // is the only thing that can make the register grid useful.

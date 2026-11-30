@@ -37,9 +37,17 @@ const MAX_READ_TASKS: usize = 64;
 /// Maximum number of write operations accepted in a single `modbus/write` call.
 const MAX_WRITE_TASKS: usize = 32;
 
-/// Tool names advertised through `mcp/tools`. Every one of them is read-only, so
-/// DBX runs them without a per-call confirmation prompt.
-const MCP_READ_TOOLS: [&str; 1] = ["modbus_read"];
+/// Tool names advertised through `mcp/tools`. Only the first and third are
+/// read-only; the others mutate a device or a register and must be confirmed.
+const MCP_TOOLS: [&str; 5] = [
+    "modbus_read",
+    "modbus_write",
+    "modbus_list_devices",
+    "modbus_create_device",
+    "modbus_configure_device",
+];
+const MCP_MUTATING_TOOLS: [&str; 3] =
+    ["modbus_write", "modbus_create_device", "modbus_configure_device"];
 
 /// Told to the host when a connection-level action needs an address that the
 /// connection does not carry. Creating a workspace asks for a name only — the
@@ -50,6 +58,77 @@ const NO_HOST_MESSAGE: &str = "This Modbus workspace has no address of its own. 
 /// connection form no longer collects them, so these fall back to the classic
 /// defaults and the workbench names them explicitly on every read and write.
 type ModbusDefaults = (String, String, u8);
+
+/// A workbench device definition. The UI owns persistence in `host.storage`;
+/// the sidecar keeps a mirror so MCP calls can create and configure devices
+/// without reaching into the UI's storage. The workbench pulls this mirror on
+/// boot and writes its own definitions back on every edit.
+#[derive(Clone, Debug, PartialEq)]
+struct DeviceConfig {
+    id: String,
+    name: String,
+    host: String,
+    port: u16,
+    unit_id: u8,
+    timeout_ms: u64,
+    byte_order: String,
+    word_order: String,
+}
+
+impl DeviceConfig {
+    fn from_value(value: &Value) -> Result<Self, String> {
+        let id = value.get("id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if id.is_empty() {
+            return Err("a device needs an id".to_string());
+        }
+        let port = value
+            .get("port")
+            .and_then(Value::as_u64)
+            .unwrap_or(502)
+            .clamp(1, 65_535) as u16;
+        let unit_id = value
+            .get("unitId")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .min(255) as u8;
+        let timeout_ms = value
+            .get("timeoutMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(3000)
+            .clamp(200, 120_000);
+        Ok(Self {
+            id,
+            name: value.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+            host: value.get("host").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+            port,
+            unit_id,
+            timeout_ms,
+            byte_order: value
+                .get("byteOrder")
+                .and_then(Value::as_str)
+                .unwrap_or("ABCD")
+                .to_string(),
+            word_order: value
+                .get("wordOrder")
+                .and_then(Value::as_str)
+                .unwrap_or("big")
+                .to_string(),
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "host": self.host,
+            "port": self.port,
+            "unitId": self.unit_id,
+            "timeoutMs": self.timeout_ms,
+            "byteOrder": self.byte_order,
+            "wordOrder": self.word_order,
+        })
+    }
+}
 
 /// Device sessions are opened by the workbench itself, one per device in its
 /// list, so they are keyed distinctly from the connection DBX opened. The host
@@ -78,6 +157,12 @@ struct Plugin {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// Byte order, word order and unit id captured when the connection opened.
     defaults: Mutex<HashMap<String, ModbusDefaults>>,
+    /// Which workbench device an AI call for a host connection should read.
+    /// The host only knows its own connection id; devices are keyed `device:*`.
+    active_devices: Mutex<HashMap<String, String>>,
+    /// Mirror of the workbench's device definitions, so MCP tools can see and
+    /// manage devices the UI created and the UI can pick up MCP-created ones.
+    devices: Mutex<HashMap<String, DeviceConfig>>,
 }
 
 impl Plugin {
@@ -85,6 +170,8 @@ impl Plugin {
         Ok(Self {
             sessions: Mutex::new(HashMap::new()),
             defaults: Mutex::new(HashMap::new()),
+            active_devices: Mutex::new(HashMap::new()),
+            devices: Mutex::new(HashMap::new()),
         })
     }
 
@@ -137,6 +224,170 @@ impl Plugin {
             .ok()
             .and_then(|map| map.get(connection_id).cloned())
             .unwrap_or_else(|| ("ABCD".to_string(), "big".to_string(), 1))
+    }
+
+    /// Routes an AI tool call bound to a host connection to the device the
+    /// workbench currently has focused. No session is opened here; the workbench
+    /// still owns device connections, so a closed device simply cannot be read.
+    fn bind(&self, connection_id: String, device_id: &str) -> Result<bool, PluginError> {
+        if connection_id.trim().is_empty() || device_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let mut map = self
+            .active_devices
+            .lock()
+            .map_err(|_| PluginError::new(-32000, "Device binding is poisoned"))?;
+        map.insert(connection_id, device_key(device_id));
+        Ok(true)
+    }
+
+    fn has_session(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .map(|sessions| sessions.contains_key(session_id))
+            .unwrap_or(false)
+    }
+
+    /// Direct session first (a legacy connection with its own endpoint), then
+    /// the workbench device bound to this host connection.
+    fn bound_session_id(&self, connection_id: &str) -> Option<String> {
+        if self.has_session(connection_id) {
+            return Some(connection_id.to_string());
+        }
+        let target = self
+            .active_devices
+            .lock()
+            .ok()?
+            .get(connection_id)
+            .cloned()?;
+        if self.has_session(&target) { Some(target) } else { None }
+    }
+
+    /// A standalone workbench has no host connection id to bind, but one open
+    /// device is unambiguous. More than one device needs an explicit binding.
+    fn only_device_session(&self) -> Option<String> {
+        let sessions = self.sessions.lock().ok()?;
+        let mut keys = sessions.keys().filter(|key| key.as_str().starts_with(DEVICE_PREFIX));
+        let first = (*keys.next()?).clone();
+        if keys.next().is_some() { None } else { Some(first) }
+    }
+
+    /// Merges device definitions into the mirror.
+    ///
+    /// `replace` is the boot-time path: the workbench sends its full list and
+    /// the two sides converge without a storage API in the sidecar. `merge` is
+    /// the edit path: the workbench only pushes what it touched, because a full
+    /// replace would delete a device an MCP client created while the workbench
+    /// page was open and had not seen it yet.
+    ///
+    /// A device with no host is still kept (the workbench allows an unfinished
+    /// draft), but it is never dialled.
+    fn sync_devices(&self, values: &[Value], replace: bool) -> Result<usize, PluginError> {
+        let mut parsed: Vec<DeviceConfig> = Vec::new();
+        for value in values {
+            parsed.push(DeviceConfig::from_value(value).map_err(|error| {
+                PluginError::new(-32602, format!("Invalid device definition: {error}"))
+            })?);
+        }
+        let mut map = self
+            .devices
+            .lock()
+            .map_err(|_| PluginError::new(-32000, "Device registry is poisoned"))?;
+        if replace {
+            map.clear();
+        }
+        for device in parsed {
+            map.insert(device.id.clone(), device);
+        }
+        Ok(map.len())
+    }
+
+    fn list_devices(&self) -> Result<Vec<Value>, PluginError> {
+        let map = self
+            .devices
+            .lock()
+            .map_err(|_| PluginError::new(-32000, "Device registry is poisoned"))?;
+        let mut values: Vec<Value> = map.values().map(DeviceConfig::to_value).collect();
+        values.sort_by(|a, b| {
+            a.get("id").and_then(Value::as_str).unwrap_or("")
+                .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
+        });
+        Ok(values)
+    }
+
+    fn get_device(&self, id: &str) -> Result<Option<DeviceConfig>, PluginError> {
+        let map = self
+            .devices
+            .lock()
+            .map_err(|_| PluginError::new(-32000, "Device registry is poisoned"))?;
+        Ok(map.get(id).cloned())
+    }
+
+    fn put_device(&self, device: DeviceConfig) -> Result<(), PluginError> {
+        let mut map = self
+            .devices
+            .lock()
+            .map_err(|_| PluginError::new(-32000, "Device registry is poisoned"))?;
+        map.insert(device.id.clone(), device);
+        Ok(())
+    }
+
+    fn remove_device(&self, id: &str) -> Result<bool, PluginError> {
+        let mut map = self
+            .devices
+            .lock()
+            .map_err(|_| PluginError::new(-32000, "Device registry is poisoned"))?;
+        Ok(map.remove(id).is_some())
+    }
+
+    /// Opens a device from its definition. Shared by the workbench's
+    /// `modbus/open` and the MCP create/configure tools so both probe and bind
+    /// identically. An empty host only stores the definition — never dials.
+    fn open_config(&self, device: &DeviceConfig, connection_id: Option<&str>) -> Result<Value, PluginError> {
+        let key = device_key(&device.id);
+        if let Some(connection_id) = connection_id.filter(|id| !id.is_empty()) {
+            self.bind(connection_id.to_string(), &device.id)?;
+        }
+        if let Some(previous) = self.drop_session(&key) {
+            let Session::Modbus(session) = previous.as_ref();
+            session.disconnect();
+        }
+        if device.host.is_empty() {
+            return Ok(json!({
+                "success": false,
+                "message": "Device has no host; definition saved but not connected."
+            }));
+        }
+        let session = ModbusSession::new(
+            &device.host,
+            device.port,
+            Duration::from_millis(device.timeout_ms),
+        );
+        let endpoint = session.endpoint();
+        let started = Instant::now();
+        let probe = session.probe();
+        let latency_ms = started.elapsed().as_millis() as u64;
+        match probe {
+            Ok((_, note)) => {
+                self.store(
+                    key,
+                    Session::Modbus(session),
+                    Some((device.byte_order.clone(), device.word_order.clone(), device.unit_id)),
+                )?;
+                Ok(json!({
+                    "success": true,
+                    "endpoint": endpoint,
+                    "latencyMs": latency_ms,
+                    "message": format!("{endpoint} reachable; {note}"),
+                }))
+            }
+            Err(error) => Ok(json!({
+                "success": false,
+                "endpoint": endpoint,
+                "latencyMs": latency_ms,
+                "message": format!("Cannot reach {endpoint}: {error}"),
+            })),
+        }
     }
 }
 
@@ -375,6 +626,7 @@ fn read_task_inner(
                     "unitId": unit_id,
                     "area": area,
                     "address": address,
+                    "plcAddress": modbus::plc_address(area, address),
                     "quantity": quantity,
                     "values": bits,
                 }),
@@ -397,6 +649,7 @@ fn read_task_inner(
                         "unitId": unit_id,
                         "area": area,
                         "address": address,
+                        "plcAddress": modbus::plc_address(area, address),
                         "quantity": quantity,
                         "dataType": data_type,
                         "byteOrder": byte_order,
@@ -496,6 +749,7 @@ fn write_coils(
             "unitId": unit_id,
             "area": area,
             "address": address,
+            "plcAddress": modbus::plc_address(area, address),
             "written": count,
         }),
         Err(error) => json!({ "ok": false, "error": error }),
@@ -577,6 +831,7 @@ fn write_registers(
             "unitId": unit_id,
             "area": area,
             "address": address,
+            "plcAddress": modbus::plc_address(area, address),
             "dataType": data_type,
             "registers": registers,
             "written": count,
@@ -608,7 +863,9 @@ impl PluginHandler for Plugin {
             // endpoint DBX passed in when the workbench was opened.
             "modbus/open" => self.modbus_open(&params),
             "modbus/close" => self.modbus_close(&params),
+            "modbus/bind" => self.modbus_bind(&params),
             "modbus/devices" => self.modbus_devices(),
+            "modbus/config" => self.modbus_config(&params),
             "modbus/connection_info" => self.modbus_connection_info(&params),
             "mcp/tools" => Ok(self.mcp_tools()),
             "mcp/call" => self.mcp_call(&params),
@@ -713,6 +970,9 @@ impl Plugin {
 
     fn disconnect(&self, params: &Value) -> Result<Value, PluginError> {
         let connection_id = connection_id(params)?;
+        if let Ok(mut map) = self.active_devices.lock() {
+            map.remove(&connection_id);
+        }
         match self.drop_session(&connection_id) {
             Some(session) => {
                 let Session::Modbus(session) = session.as_ref();
@@ -750,6 +1010,17 @@ impl Plugin {
         Ok(json!({ "results": results }))
     }
 
+    /// Points an AI tool call bound to this host connection at the device the
+    /// workbench is currently showing. This is only routing metadata: it must
+    /// never open a socket, because discovery calls can reach the sidecar
+    /// without the user having asked for any work.
+    fn modbus_bind(&self, params: &Value) -> Result<Value, PluginError> {
+        let connection_id = param_text(params, "connectionId").unwrap_or_default();
+        let device_id = param_text(params, "deviceId").unwrap_or_default();
+        let bound = self.bind(connection_id, &device_id)?;
+        Ok(json!({ "success": true, "bound": bound }))
+    }
+
     /// Opens (or re-opens) a device session and reports whether the endpoint
     /// actually answers, with the round-trip it took.
     ///
@@ -761,58 +1032,33 @@ impl Plugin {
             .ok_or_else(|| PluginError::new(-32602, "Missing deviceId"))?;
         let host = param_text(params, "host")
             .ok_or_else(|| PluginError::new(-32602, "Missing host"))?;
-        if host.is_empty() {
-            return Err(PluginError::new(-32602, "Missing host"));
+        let mut definition = DeviceConfig {
+            id: device_id,
+            name: param_text(params, "name").unwrap_or_default(),
+            host,
+            port: param_u64(params, "port").unwrap_or(502).clamp(1, 65_535) as u16,
+            unit_id: param_u64(params, "unitId").unwrap_or(1).min(255) as u8,
+            timeout_ms: param_u64(params, "timeoutMs").unwrap_or(3000).clamp(200, 120_000),
+            byte_order: param_text(params, "byteOrder").unwrap_or_else(|| "ABCD".to_string()),
+            word_order: param_text(params, "wordOrder").unwrap_or_else(|| "big".to_string()),
+        };
+        // Keep the mirror in step so an MCP client knows this device exists even
+        // before the UI has pushed its own list.
+        if let Ok(Some(existing)) = self.get_device(&definition.id) {
+            if definition.name.is_empty() { definition.name = existing.name; }
         }
-        let port = param_u64(params, "port").unwrap_or(502).clamp(1, 65_535) as u16;
-        let timeout_ms = param_u64(params, "timeoutMs")
-            .unwrap_or(3000)
-            .clamp(200, 120_000);
-        let unit_id = param_u64(params, "unitId").unwrap_or(1).min(255) as u8;
-        let byte_order = param_text(params, "byteOrder").unwrap_or_else(|| "ABCD".to_string());
-        let word_order = param_text(params, "wordOrder").unwrap_or_else(|| "big".to_string());
-
-        let key = device_key(&device_id);
-        // Re-opening replaces the previous session, so the device form can be
-        // saved and reconnected without leaking a socket.
-        if let Some(previous) = self.drop_session(&key) {
-            let Session::Modbus(session) = previous.as_ref();
-            session.disconnect();
-        }
-
-        let session = ModbusSession::new(host.as_str(), port, Duration::from_millis(timeout_ms));
-        let endpoint = session.endpoint();
-        let started = Instant::now();
-        let probe = session.probe();
-        let latency_ms = started.elapsed().as_millis() as u64;
-
-        match probe {
-            Ok((_, note)) => {
-                self.store(
-                    key,
-                    Session::Modbus(session),
-                    Some((byte_order, word_order, unit_id)),
-                )?;
-                Ok(json!({
-                    "success": true,
-                    "endpoint": endpoint,
-                    "latencyMs": latency_ms,
-                    "message": format!("{endpoint} reachable; {note}"),
-                }))
-            }
-            Err(error) => Ok(json!({
-                "success": false,
-                "endpoint": endpoint,
-                "latencyMs": latency_ms,
-                "message": format!("Cannot reach {endpoint}: {error}"),
-            })),
-        }
+        self.put_device(definition.clone())?;
+        self.open_config(&definition, param_text(params, "connectionId").as_deref())
     }
 
     fn modbus_close(&self, params: &Value) -> Result<Value, PluginError> {
         let device_id = param_text(params, "deviceId")
             .ok_or_else(|| PluginError::new(-32602, "Missing deviceId"))?;
-        let closed = match self.drop_session(&device_key(&device_id)) {
+        let key = device_key(&device_id);
+        if let Ok(mut map) = self.active_devices.lock() {
+            map.retain(|_, target| target.as_str() != key.as_str());
+        }
+        let closed = match self.drop_session(&key) {
             Some(session) => {
                 let Session::Modbus(session) = session.as_ref();
                 session.disconnect();
@@ -820,7 +1066,30 @@ impl Plugin {
             }
             None => false,
         };
-        Ok(json!({ "success": true, "closed": closed }))
+        // `remove: true` is the workbench deleting the device; a plain close
+        // only drops the socket and keeps the definition.
+        let removed = if params.get("remove").and_then(Value::as_bool).unwrap_or(false) {
+            self.remove_device(&device_id)?
+        } else {
+            false
+        };
+        Ok(json!({ "success": true, "closed": closed, "removed": removed }))
+    }
+
+    /// The device mirror. The UI pushes its device definitions here (with
+    /// `merge: true` after an edit, so a device an MCP client just created is
+    /// not wiped) and pulls them back without `devices`, which is how the
+    /// workbench sees devices it did not create itself.
+    fn modbus_config(&self, params: &Value) -> Result<Value, PluginError> {
+        if let Some(values) = params.get("devices").and_then(Value::as_array) {
+            let replace = !params
+                .get("merge")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let count = self.sync_devices(values, replace)?;
+            return Ok(json!({ "success": true, "count": count }));
+        }
+        Ok(json!({ "success": true, "devices": self.list_devices()? }))
     }
 
     /// Which devices currently hold an open session. The workbench asks on boot
@@ -901,7 +1170,9 @@ impl Plugin {
 
 
 
-    /// Read-only tools offered to the DBX AI assistant.
+    /// Tools offered to the DBX AI assistant and the external MCP server.
+    /// Mutating tools are deliberately not marked `readOnlyHint`, so the host
+    /// asks the user for approval before they run.
     fn mcp_tools(&self) -> Value {
         json!({
             "tools": [
@@ -911,6 +1182,10 @@ impl Plugin {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
+                            "connectionId": {
+                                "type": "string",
+                                "description": "DBX plugin connection id. The host injects the bound connection; do not supply this argument."
+                            },
                             "area": {
                                 "type": "string",
                                 "description": "Register area to read.",
@@ -918,7 +1193,7 @@ impl Plugin {
                             },
                             "address": {
                                 "type": "integer",
-                                "description": "Zero-based address of the first item.",
+                                "description": "Zero-based protocol address of the first item. The workbench prints the PLC label (holding offset 0 shows as 40001); pass the offset here, not the 4xxxx label.",
                                 "minimum": 0,
                                 "maximum": 65535
                             },
@@ -949,6 +1224,112 @@ impl Plugin {
                     },
                     "annotations": { "readOnlyHint": true, "title": "Read Modbus TCP values" }
                 },
+                {
+                    "name": "modbus_write",
+                    "description": "Write values to Modbus TCP holding registers or coils on an open device. Discrete inputs and input registers are read-only. Set confirm to true to actually send the write; without it the call is refused. Writes change physical outputs on the device.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "connectionId": {
+                                "type": "string",
+                                "description": "DBX plugin connection id. The host injects the bound connection; do not supply this argument."
+                            },
+                            "deviceId": {
+                                "type": "string",
+                                "description": "Optional workbench device id to target. Defaults to the bound or only open device."
+                            },
+                            "area": {
+                                "type": "string",
+                                "description": "Area to write. Only coils and holding registers are writable.",
+                                "enum": ["coil", "holding"]
+                            },
+                            "address": {
+                                "type": "integer",
+                                "description": "Zero-based protocol address of the first item. The workbench prints the PLC label (holding offset 0 shows as 40001); pass the offset here, not the 4xxxx label.",
+                                "minimum": 0,
+                                "maximum": 65535
+                            },
+                            "value": {
+                                "description": "Single value. Boolean for coils; number for registers."
+                            },
+                            "values": {
+                                "type": "array",
+                                "description": "Multiple values for one write. Booleans for coils; numbers for registers."
+                            },
+                            "dataType": {
+                                "type": "string",
+                                "description": "How to encode register values.",
+                                "enum": ["uint16", "int16", "uint32", "int32", "float32", "uint64", "int64", "float64"]
+                            },
+                            "byteOrder": {
+                                "type": "string",
+                                "enum": ["ABCD", "BADC", "CDAB", "DCBA"]
+                            },
+                            "wordOrder": { "type": "string", "enum": ["big", "little"] },
+                            "unitId": { "type": "integer", "minimum": 0, "maximum": 255 },
+                            "raw": {
+                                "type": "boolean",
+                                "description": "Treat register values as literal 16-bit values (0..65535) instead of encoding them."
+                            },
+                            "confirm": {
+                                "type": "boolean",
+                                "description": "Must be true. Confirms that the write should be sent to the device."
+                            }
+                        },
+                        "required": ["area", "address", "confirm"]
+                    },
+                    "annotations": { "title": "Write Modbus TCP values" }
+                },
+                {
+                    "name": "modbus_list_devices",
+                    "description": "List the device definitions known to the Modbus workbench (id, name, host, port, unit id, byte order, word order). Use this to find a device id before reading or writing.",
+                    "inputSchema": { "type": "object", "properties": {} },
+                    "annotations": { "readOnlyHint": true, "title": "List Modbus devices" }
+                },
+                {
+                    "name": "modbus_create_device",
+                    "description": "Create a device definition in the Modbus workbench and probe it. The definition is synced to the workbench so the user sees it on next load. A device with an empty host is kept as a draft and never dialled. Set confirm to true to create it.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "id": {
+                                "type": "string",
+                                "description": "Stable device id. Use a short lowercase slug, e.g. plc-line-1."
+                            },
+                            "name": { "type": "string", "description": "Display name." },
+                            "host": { "type": "string", "description": "IP address or hostname. Empty keeps an undialled draft." },
+                            "port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "TCP port, default 502." },
+                            "unitId": { "type": "integer", "minimum": 0, "maximum": 255 },
+                            "timeoutMs": { "type": "integer", "minimum": 200, "maximum": 120000 },
+                            "byteOrder": { "type": "string", "enum": ["ABCD", "BADC", "CDAB", "DCBA"] },
+                            "wordOrder": { "type": "string", "enum": ["big", "little"] },
+                            "connectionId": { "type": "string", "description": "Host-injected connection id; binds the new device as the active one." },
+                            "confirm": { "type": "boolean", "description": "Must be true." }
+                        },
+                        "required": ["id", "confirm"]
+                    },
+                    "annotations": { "title": "Create a Modbus device" }
+                },
+                {
+                    "name": "modbus_configure_device",
+                    "description": "Update an existing device definition (name, host, port, unit id, byte order, word order) and reconnect it if the endpoint or protocol settings changed. Set confirm to true to apply.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Id of the device to update." },
+                            "name": { "type": "string" },
+                            "host": { "type": "string" },
+                            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                            "unitId": { "type": "integer", "minimum": 0, "maximum": 255 },
+                            "timeoutMs": { "type": "integer", "minimum": 200, "maximum": 120000 },
+                            "byteOrder": { "type": "string", "enum": ["ABCD", "BADC", "CDAB", "DCBA"] },
+                            "wordOrder": { "type": "string", "enum": ["big", "little"] },
+                            "confirm": { "type": "boolean", "description": "Must be true." }
+                        },
+                        "required": ["id", "confirm"]
+                    },
+                    "annotations": { "title": "Configure a Modbus device" }
+                },
             ]
         })
     }
@@ -961,16 +1342,28 @@ impl Plugin {
         // Check the tool name before the connection. Resolving the connection
         // first makes an unknown tool report "No open plugin connection", which
         // hides the actual mistake. Must stay in step with `mcp/tools`.
-        if !MCP_READ_TOOLS.contains(&tool) {
+        if !MCP_TOOLS.contains(&tool) {
             return Err(PluginError::new(-32602, format!("Unknown tool {tool}")));
         }
         let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+        // Mutating tools need an explicit in-arguments confirmation in addition
+        // to the host's approval prompt. The model cannot trip over a read and
+        // end up changing a physical output.
+        if MCP_MUTATING_TOOLS.contains(&tool)
+            && !arguments.get("confirm").and_then(Value::as_bool).unwrap_or(false)
+        {
+            return Ok(mcp_error(&format!(
+                "{tool} changes state. Re-run with confirm: true after checking the arguments."
+            )));
+        }
 
         // The host strips connectionId from the model-visible schema and injects
         // the bound connection; fall back to the lifecycle payload for older hosts.
         let connection_id = arguments
             .get("connectionId")
             .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
             .map(str::to_string)
             .or_else(|| {
                 params
@@ -978,24 +1371,86 @@ impl Plugin {
                     .and_then(|lifecycle| lifecycle.get("connection"))
                     .and_then(|connection| connection.get("id"))
                     .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
                     .map(str::to_string)
             });
-        let Some(connection_id) = connection_id else {
-            return Ok(mcp_error(
-                "No open plugin connection is bound to this tool call.",
-            ));
-        };
 
         // A failing tool has to reach the model as `isError`, not abort the whole
         // call. Wrapping the dispatch in a closure keeps `?` inside the tool body
         // so the error becomes a value here instead of escaping the handler.
         let result = (|| -> Result<Value, PluginError> {
             match tool {
-                "modbus_read" => {
-                    let session = self.lookup(&connection_id)?;
+                "modbus_list_devices" => Ok(json!({ "devices": self.list_devices()? })),
+                "modbus_create_device" => {
+                    let device = DeviceConfig::from_value(&arguments)
+                        .map_err(|error| PluginError::new(-32602, error))?;
+                    self.put_device(device.clone())?;
+                    let opened = self.open_config(&device, connection_id.as_deref())?;
+                    Ok(json!({
+                        "success": true,
+                        "device": device.to_value(),
+                        "connected": opened.get("success").and_then(Value::as_bool).unwrap_or(false),
+                        "message": opened.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
+                    }))
+                }
+                "modbus_configure_device" => {
+                    let id = arguments
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| PluginError::new(-32602, "Missing device id"))?;
+                    let mut device = self.get_device(id)?.ok_or_else(|| {
+                        PluginError::new(-32602, format!("Unknown device {id}; list devices first"))
+                    })?;
+                    // Merge only the fields the caller supplied; the rest stay
+                    // as the workbench defined them.
+                    let mut merged = device.to_value();
+                    for key in ["name", "host", "port", "unitId", "timeoutMs", "byteOrder", "wordOrder"] {
+                        if let Some(value) = arguments.get(key) {
+                            merged[key] = value.clone();
+                        }
+                    }
+                    device = DeviceConfig::from_value(&merged)
+                        .map_err(|error| PluginError::new(-32602, error))?;
+                    self.put_device(device.clone())?;
+                    let opened = self.open_config(&device, connection_id.as_deref())?;
+                    Ok(json!({
+                        "success": true,
+                        "device": device.to_value(),
+                        "connected": opened.get("success").and_then(Value::as_bool).unwrap_or(false),
+                        "message": opened.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
+                    }))
+                }
+                // Read and write need an actual socket. An explicit deviceId wins;
+                // otherwise use the bound device, then the single open device.
+                "modbus_read" | "modbus_write" => {
+                    let session_id = arguments
+                        .get("deviceId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(|id| device_key(id))
+                        .or_else(|| {
+                            connection_id
+                                .as_deref()
+                                .and_then(|id| self.bound_session_id(id))
+                        })
+                        .or_else(|| self.only_device_session());
+                    let Some(session_id) = session_id else {
+                        return Ok(mcp_error(&format!(
+                            "No open Modbus device. Create one with modbus_create_device or open a device in the workbench, then retry."
+                        )));
+                    };
+                    let session = self.lookup(&session_id)?;
                     let Session::Modbus(session) = session.as_ref();
-                    let defaults = self.modbus_defaults_for(&connection_id);
-                    Ok(read_task(session, &arguments, &defaults))
+                    let defaults = self.modbus_defaults_for(&session_id);
+                    if tool == "modbus_read" {
+                        Ok(read_task(session, &arguments, &defaults))
+                    } else {
+                        // The shared write helper accepts one task; the MCP
+                        // schema exposes a single write to keep approval readable.
+                        Ok(write_task(session, &arguments, &defaults))
+                    }
                 }
                 other => Err(PluginError::new(-32602, format!("Unknown tool {other}"))),
             }
@@ -1144,6 +1599,41 @@ mod tests {
         assert_eq!("8f2c1a".strip_prefix(DEVICE_PREFIX), None);
     }
 
+    /// An AI tool carries the host connection id, but the workbench owns the
+    /// Modbus sessions under `device:*`. The binding must bridge the two.
+    #[test]
+    fn ai_connection_resolves_to_the_bound_workbench_device() {
+        let plugin = Plugin::new().unwrap();
+        let key = device_key("plc-1");
+        plugin
+            .store(
+                key.clone(),
+                Session::Modbus(ModbusSession::new("127.0.0.1", 502, Duration::from_millis(100))),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(plugin.bound_session_id("host-conn"), None);
+        plugin.bind("host-conn".to_string(), "plc-1").unwrap();
+        assert_eq!(plugin.bound_session_id("host-conn"), Some(key.clone()));
+
+        // A legacy connection that owns a session directly wins over the alias.
+        plugin
+            .store(
+                "host-conn".to_string(),
+                Session::Modbus(ModbusSession::new("127.0.0.1", 503, Duration::from_millis(100))),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            plugin.bound_session_id("host-conn"),
+            Some("host-conn".to_string())
+        );
+
+        let _ = plugin.drop_session(&key);
+        assert_eq!(plugin.only_device_session(), None);
+    }
+
     /// The endpoint reported back to the workbench is re-split into a host and a
     /// port it can put in the device form.
     #[test]
@@ -1199,5 +1689,109 @@ mod tests {
         assert_eq!(10u64.clamp(200, 120_000), 200);
         assert_eq!(500_000u64.clamp(200, 120_000), 120_000);
         assert_eq!(999u64.min(255), 255);
+    }
+
+    #[test]
+    fn device_registry_syncs_and_lists_definitions() {
+        let plugin = Plugin::new().unwrap();
+        let devices = json!([
+            { "id": "plc-b", "host": "10.0.0.2", "port": 1502, "unitId": 3 },
+            { "id": "plc-a", "name": "Line A", "host": "10.0.0.1" }
+        ]);
+        let values = devices.as_array().unwrap();
+        assert_eq!(plugin.sync_devices(values, true).unwrap(), 2);
+        let listed = plugin.list_devices().unwrap();
+        // Sorted by id, so the list is stable for the model.
+        assert_eq!(listed[0]["id"], "plc-a");
+        assert_eq!(listed[0]["port"], 502);
+        assert_eq!(listed[0]["unitId"], 1);
+        assert_eq!(listed[1]["host"], "10.0.0.2");
+        assert_eq!(listed[1]["port"], 1502);
+
+        // A replacement drops devices the UI no longer has.
+        assert_eq!(
+            plugin
+                .sync_devices(&[json!({ "id": "plc-a", "host": "10.0.0.9" })], true)
+                .unwrap(),
+            1
+        );
+        assert_eq!(plugin.get_device("plc-b").unwrap(), None);
+        assert_eq!(plugin.get_device("plc-a").unwrap().unwrap().host, "10.0.0.9");
+    }
+
+    #[test]
+    fn a_merge_keeps_devices_an_mcp_client_created() {
+        let plugin = Plugin::new().unwrap();
+        // An MCP client creates a device while the workbench page is open.
+        plugin
+            .put_device(
+                DeviceConfig::from_value(&json!({
+                    "id": "from-ai", "name": "AI device", "host": "10.0.0.50"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        // The workbench then saves an edit to its own device. A full replace
+        // would delete `from-ai`; a merge must not.
+        assert_eq!(
+            plugin
+                .sync_devices(
+                    &[json!({ "id": "mine", "host": "10.0.0.1" })],
+                    false
+                )
+                .unwrap(),
+            2
+        );
+        assert!(plugin.get_device("from-ai").unwrap().is_some());
+        assert!(plugin.get_device("mine").unwrap().is_some());
+    }
+
+    #[test]
+    fn mcp_tool_names_match_the_dispatch_whitelist() {
+        let plugin = Plugin::new().unwrap();
+        let tools = plugin.mcp_tools();
+        let listed: Vec<&str> = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed.len(), MCP_TOOLS.len());
+        for name in &listed {
+            assert!(MCP_TOOLS.contains(name), "tool {name} is not dispatched");
+        }
+        for name in MCP_TOOLS {
+            assert!(listed.contains(&name), "dispatched tool {name} is not advertised");
+        }
+        // Read tools are safe to auto-run; mutating ones must require approval.
+        for tool in tools["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let read_only = tool["annotations"]["readOnlyHint"].as_bool().unwrap_or(false);
+            assert_eq!(
+                read_only,
+                !MCP_MUTATING_TOOLS.contains(&name),
+                "wrong readOnlyHint on {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn mutating_mcp_tools_require_confirmation() {
+        let plugin = Plugin::new().unwrap();
+        for tool in MCP_MUTATING_TOOLS {
+            let response = plugin
+                .mcp_call(&json!({ "tool": tool, "arguments": {} }))
+                .unwrap();
+            assert_eq!(response["isError"], true);
+            assert!(response["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("confirm: true"));
+        }
+        // A read tool with no arguments reaches connection resolution instead.
+        let response = plugin
+            .mcp_call(&json!({ "tool": "modbus_list_devices", "arguments": {} }))
+            .unwrap();
+        assert_eq!(response["isError"], false);
     }
 }

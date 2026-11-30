@@ -1,7 +1,7 @@
 ## Plugin update
 
 - Plugin ID: `io.github.yuzhi.modbus` (existing catalog entry, first published at `0.1.0` by merged PR #323)
-- Version: `0.2.2`
+- Version: `0.3.0`
 - Publisher ID: `yuzhi` (unchanged — this is a version update, not a new listing or an identity transfer)
 
 `plugins/io.github.yuzhi.modbus.json` and `catalog/` were not edited by hand; the
@@ -18,11 +18,11 @@ only added file is `candidates/io.github.yuzhi.modbus.json`.
 
 ## Version
 
-`0.2.2` is a fresh tag, cut after `0.2.1` on the same `yuzhi` identity.
+`0.3.0` is a fresh tag, cut after `0.2.2` on the same `yuzhi` identity.
 
 ## Source repository and tag
 
-https://github.com/bobocha214/dbx-plugin-modbus — tag `v0.2.2`
+https://github.com/bobocha214/dbx-plugin-modbus — tag `v0.3.0`
 
 Candidates are the unsigned `.dbxp` assets attached to that release, built by
 `t8y2/dbx/.github/workflows/plugin-release-reusable.yml@main` on one native
@@ -30,8 +30,37 @@ runner per target (five targets). SHA-256 and size are pinned to the bytes the
 release workflow uploaded; `release-candidates.json` on the release carries the
 same values.
 
-## What 0.2.2 delivers
+## What 0.3.0 delivers
 
+- **Stable reconnection.** The polling loop no longer clears the backoff timer,
+  so a dropped device retries on a 1→30 s schedule instead of redialling on every
+  tick; this prevents the reconnect storm that exhausted PLC connection slots.
+  The dial probe now reuses one socket, and out-of-sync MBAP frames (mismatched
+  transaction id, wrong protocol id, truncated response) are retried once on a
+  fresh connection instead of sticking the session on a dead socket. Modbus
+  exception responses are still never retried.
+- **AI and MCP access.** The workbench's `modbus_read` tool resolves the
+  host-bound connection to the focused workbench device, so the DBX Agent reads
+  the device the user selected. Five tools are exposed to the built-in Agent and
+  the external DBX MCP server: `modbus_read` and `modbus_list_devices` at
+  `access: read`, plus `modbus_write`, `modbus_create_device` and
+  `modbus_configure_device` at `access: write`. Every mutating tool additionally
+  requires an explicit `confirm: true` argument, so an accidental call cannot
+  change a physical output. Device definitions are mirrored into the sidecar:
+  devices created by an MCP client appear in the workbench on its next load, and
+  workbench edits are pushed back to the mirror. The device page also has a
+  refresh button and re-reads the mirror every five seconds while it is open, so
+  a device an MCP client creates shows up without reopening the workbench.
+  Workbench saves now merge into the mirror instead of replacing it — otherwise
+  an edit made while the page was open would delete the device the AI had just
+  created — and deleting a device removes its mirrored definition too. `host.ai`
+  is declared, and the plugin requires DBX ≥ 0.6.31 for the external-tool schema.
+- **Addresses read like PLC documentation.** Holding registers start at 40001,
+  input registers at 30001, discrete inputs at 10001 and coils at 00001, which
+  is how a device manual prints them — no more counting from 00000 and guessing
+  the area. The start field still takes the zero-based protocol address and the
+  form spells out the conversion, so a 4xxxx label is never sent by mistake. AI
+  read and write results also return the label as `plcAddress`.
 - **The register sheet now follows Modbus Poll.** `Rows` is the only layout
   setting: columns follow as `values / rows`, values fill down each column and
   paging is gone, so an address never moves between cells when the view changes.
@@ -65,8 +94,14 @@ same values.
 
 ## Permissions, data access, and network access
 
-Manifest permissions: `host.storage` only.
+Manifest permissions: `host.ai`, `host.storage`.
 
+- `host.ai` — publishes the workbench's AI recommendations and lets the DBX
+  Agent call the plugin's read-only `modbus_read` tool after the user enables
+  built-in AI tools in Plugin Center. The same tools are declared for the
+  external DBX MCP server: reads at `access: read`, writes and device management
+  at `access: write`, each also gated on a `confirm: true` argument. The plugin
+  never calls a model itself.
 - `host.storage` — persists the user's devices and range configurations. Live
   register values are deliberately not persisted.
 - **Network** — outbound Modbus TCP to the `host:port` the user typed into a

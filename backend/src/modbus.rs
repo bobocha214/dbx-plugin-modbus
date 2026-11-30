@@ -21,9 +21,10 @@ pub const FC_READ_INPUT_REGISTERS: u8 = 4;
 /// Modbus TCP protocol id is always 0.
 const MBAP_PROTOCOL_ID: u16 = 0;
 
-/// A single failed exchange. `retryable` is true only for transport-level
-/// failures, because re-sending a request that the device answered with an
-/// exception code would just repeat the same error.
+/// A single failed exchange. `retryable` means "drop this socket and try once
+/// on a fresh connection". That covers transport failures and MBAP frames that
+/// prove the stream is out of sync, but not a Modbus exception — re-sending a
+/// request the device already rejected would just repeat the same error.
 struct Exchange {
     retryable: bool,
     message: String,
@@ -32,6 +33,12 @@ struct Exchange {
 impl Exchange {
     fn protocol(message: impl Into<String>) -> Self {
         Self { retryable: false, message: message.into() }
+    }
+
+    /// The bytes on this socket cannot be trusted any more. The response may
+    /// be late from an earlier request, or from a different device entirely.
+    fn desync(message: impl Into<String>) -> Self {
+        Self { retryable: true, message: message.into() }
     }
 
     fn transport(error: std::io::Error, stage: &str) -> Self {
@@ -125,7 +132,17 @@ impl ModbusSession {
     /// reported as a note rather than a failure, because plenty of devices
     /// simply do not implement holding register 0.
     pub fn probe(&self) -> Result<(bool, String), String> {
-        let _stream = self.connect()?;
+        // Keep this socket in the session so the probe read reuses it. Dialing
+        // twice here used to consume two connections on every open/reopen.
+        {
+            let mut guard = self
+                .stream
+                .lock()
+                .map_err(|_| "Modbus session lock is poisoned".to_string())?;
+            if guard.is_none() {
+                *guard = Some(self.connect()?);
+            }
+        }
         // The probe is a diagnostic dial; its frames are not surfaced anywhere.
         let mut scratch = Vec::new();
         match self.read_registers(1, FC_READ_HOLDING_REGISTERS, 0, 1, &mut scratch) {
@@ -179,26 +196,34 @@ impl ModbusSession {
         let protocol_id = u16::from_be_bytes([header[2], header[3]]);
         let length = u16::from_be_bytes([header[4], header[5]]) as usize;
 
+        // Drain and capture whatever the device answered before validating it.
+        // An out-of-sync frame is exactly what the communication view needs to
+        // show, and leaving the bytes on the socket would confuse the next
+        // exchange (and the retry on a fresh socket) anyway.
+        let body = if length >= 2 {
+            let mut bytes = vec![0u8; length - 1];
+            stream
+                .read_exact(&mut bytes)
+                .map_err(|error| Exchange::transport(error, "read response body"))?;
+            bytes
+        } else {
+            Vec::new()
+        };
+        frames.push(WireFrame::rx(&header, &body));
+
         if protocol_id != MBAP_PROTOCOL_ID {
-            return Err(Exchange::protocol(format!(
+            return Err(Exchange::desync(format!(
                 "unexpected protocol id {protocol_id} in response"
             )));
         }
         if response_id != transaction_id {
-            return Err(Exchange::protocol(format!(
+            return Err(Exchange::desync(format!(
                 "transaction id mismatch: sent {transaction_id}, received {response_id}"
             )));
         }
         if length < 2 {
-            return Err(Exchange::protocol("truncated Modbus response"));
+            return Err(Exchange::desync("truncated Modbus response"));
         }
-
-        let mut body = vec![0u8; length - 1];
-        stream
-            .read_exact(&mut body)
-            .map_err(|error| Exchange::transport(error, "read response body"))?;
-
-        frames.push(WireFrame::rx(&header, &body));
 
         let function = body[0];
         if function & 0x80 != 0 {
@@ -234,8 +259,9 @@ impl ModbusSession {
         match first {
             Ok(body) => Ok(body),
             Err(error) if error.retryable => {
-                // Field devices drop idle sockets without notice. Throw the dead
-                // socket away and retry exactly once on a fresh connection.
+                // Field devices drop idle sockets without notice, and a stale
+                // or malformed MBAP frame means this socket is out of sync.
+                // Throw it away and retry exactly once on a fresh connection.
                 *guard = None;
                 let mut stream = self.connect()?;
                 let transaction_id = self.next_transaction_id();
@@ -482,6 +508,21 @@ pub fn area_function_codes(area: &str) -> Result<(u8, u8), String> {
     }
 }
 
+/// The address as PLC documentation prints it: holding register offset 0 is
+/// 40001, a coil offset 0 is 00001, input registers are 3xxxx and discrete
+/// inputs 1xxxx. A label for humans only — the frame always carries the
+/// zero-based offset, so this is never parsed back into an address.
+pub fn plc_address(area: &str, address: u16) -> String {
+    let base = match area {
+        "coil" | "coils" => 1,
+        "discrete" | "discrete_input" | "discrete_inputs" => 10_001,
+        "input" | "input_register" | "input_registers" => 30_001,
+        "holding" | "holding_register" | "holding_registers" => 40_001,
+        _ => return format!("{address:05}"),
+    };
+    format!("{:05}", base + address as u32)
+}
+
 pub fn byte_size(data_type: &str) -> Result<usize, String> {
     Ok(match data_type {
         "uint16" | "int16" => 2,
@@ -693,5 +734,75 @@ mod tests {
     fn area_lookup_rejects_unknown_areas() {
         assert_eq!(area_function_codes("holding").unwrap().0, FC_READ_HOLDING_REGISTERS);
         assert!(area_function_codes("nope").is_err());
+    }
+
+    #[test]
+    fn plc_addresses_use_the_documented_area_prefixes() {
+        assert_eq!(plc_address("coil", 0), "00001");
+        assert_eq!(plc_address("discrete", 11), "10012");
+        assert_eq!(plc_address("input", 0), "30001");
+        assert_eq!(plc_address("holding", 0), "40001");
+        assert_eq!(plc_address("holding", 119), "40120");
+        // A range that runs past 9999 grows a digit instead of wrapping.
+        assert_eq!(plc_address("holding", 10_000), "50001");
+        // An unknown area keeps the plain offset, so a typo is visible.
+        assert_eq!(plc_address("nope", 7), "00007");
+    }
+
+    /// Answers one FC3 read with holding register 0 = 42. `forced_tx_id`
+    /// deliberately desynchronises the MBAP stream when set.
+    fn serve_registers(listener: &std::net::TcpListener, forced_tx_id: Option<u16>) {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 12];
+        std::io::Read::read_exact(&mut stream, &mut request).unwrap();
+        let id = forced_tx_id.unwrap_or(u16::from_be_bytes([request[0], request[1]]));
+        let response = [
+            (id >> 8) as u8,
+            id as u8,
+            0,
+            0,
+            0,
+            5,
+            request[6],
+            FC_READ_HOLDING_REGISTERS,
+            2,
+            0,
+            42,
+        ];
+        std::io::Write::write_all(&mut stream, &response).unwrap();
+    }
+
+    #[test]
+    fn probe_uses_one_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The listener accepts exactly one socket and then goes away. A probe
+        // that dials twice would fail to read and report "TCP reachable" only.
+        let server = std::thread::spawn(move || serve_registers(&listener, None));
+        let session = ModbusSession::new("127.0.0.1", port, Duration::from_millis(800));
+        let (reachable, note) = session.probe().unwrap();
+        assert!(reachable);
+        assert_eq!(note, "holding register 0 = 42");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stale_transaction_id_is_retried_on_a_fresh_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            serve_registers(&listener, Some(0x9999));
+            serve_registers(&listener, None);
+        });
+        let session = ModbusSession::new("127.0.0.1", port, Duration::from_millis(800));
+        let mut frames = Vec::new();
+        let registers = session
+            .read_registers(1, FC_READ_HOLDING_REGISTERS, 0, 1, &mut frames)
+            .unwrap();
+        assert_eq!(registers, vec![42]);
+        // Both exchanges stay visible: tx+rx for the stale frame, tx+rx for
+        // the successful retry on the fresh socket.
+        assert_eq!(frames.len(), 4);
+        server.join().unwrap();
     }
 }
